@@ -370,9 +370,10 @@ async function quotaRefusal(res, ctx) {
   if (ctx?.accountKey && ctx?.model) {
     modelQuotaNote(ctx.accountKey, ctx.model, "exhausted", message, "upstream", undefined, ctx.providerId);
   }
+  const retryAfter = Math.max(60, Number(res.headers.get("retry-after")) || 0);
   return new Response(JSON.stringify({ error: { message: `AutoClaw: ${message || "quota exhausted"}`, type: "rate_limit_error", code } }), {
     status: 429,
-    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" },
+    headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept", "Retry-After": String(retryAfter) },
   });
 }
 
@@ -1977,9 +1978,11 @@ async function taskList(accessToken, host) {
     if (res.status === 403 && (QUOTA_CODES.has(String(code)) || (message && QUOTA_WORDS.test(message)))) {
       throw Object.assign(new Error(`AutoClaw: ${message || "quota exhausted"}`), { quota: true, signIn: "kept" });
     }
-    // 非封禁的登录失效：标记 expired，让 checkin 能用 refresh token 重试一次，
-    // 也让 magpie 不再把过期账号当成普通失败重试一整天。
-    throw Object.assign(new Error(`登录已失效（HTTP ${res.status}）`), { signIn: "expired" });
+    // 只有 401（或明确 token 拒绝码）才判 expired；普通 403（风控/权限）保留登录态。
+    if (res.status === 401 || String(code) === "410000") {
+      throw Object.assign(new Error(`登录已失效（HTTP ${res.status}）`), { signIn: "expired" });
+    }
+    throw Object.assign(new Error(`AutoClaw task-list 被拒绝（HTTP 403，非登录失效）`), { signIn: "kept" });
   }
   if (res.status === 404) {
     await res.text().catch(() => "");
@@ -2009,6 +2012,15 @@ const DAILY_TASK_GONE = "每日签到任务接口已下线";
 function optNumber(v) {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/** 次日北京时间 00:20 的 RFC3339 ISO 字符串；minMsFromNow 保证至少距 now 这么久。 */
+function nextBjIso(now = Date.now(), minMsFromNow = 0) {
+  const bj = new Date(now + 8 * 3600_000);
+  let target = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 20, 0, 0);
+  const threshold = now + Math.max(15 * 60_000, minMsFromNow);
+  while (target - 8 * 3600_000 <= threshold) target += 24 * 3600_000;
+  return new Date(target - 8 * 3600_000).toISOString();
 }
 
 /** dailySignin 结果 → magpie 原生 checkin outcome（{outcome, credit?, streak?, message?}）。
@@ -2720,7 +2732,7 @@ function __acAcquireLock(id) {
     try { mkdirSync(dir) } catch (e) {
       if (e?.code !== "EEXIST") return null
       try {
-        if (Date.now() - statSync(dir).mtimeMs > 15 * 60 * 1000) rmSync(dir, { recursive: true, force: true })
+        if (Date.now() - statSync(dir).mtimeMs > 65 * 1000) rmSync(dir, { recursive: true, force: true })
         else return null
       } catch { return null }
       try { mkdirSync(dir) } catch { return null }
@@ -2741,7 +2753,8 @@ async function __acRunExtraTasksV1(accessToken, host) {
   const todo = tasks.filter(t => t && t.task_id && !AC_ZOMBIE_V1.has(String(t.task_id)) && String(t.status || "") !== "completed" && t.completed !== true)
   // human spacing: only up to 3 non-daily tasks per run to avoid aggressive bot pattern
   for (const row of todo.slice(0, 3)) {
-    await __acSleep(3000 + Math.floor(Math.random() * 5000))
+    // 任务写请求之间保留 3–5 秒拟人随机间隔，避免连招触发 WAF
+    await __acSleep(3000 + Math.floor(Math.random() * 2000))
     const r = await __acTaskCompleteV1(accessToken, host, String(row.task_id))
     if (r.kind === "claimed" && (r.reward > 0 || r.reported)) {
       out.claimed++
@@ -2914,7 +2927,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
                   const response = new Response(fingerprint.text, {
                     status: 403,
                     statusText: fingerprint.statusText,
-                    headers: fingerprint.contentType ? { "Content-Type": fingerprint.contentType } : undefined,
+                    headers: { ...(fingerprint.contentType ? { "Content-Type": fingerprint.contentType } : {}), "X-Magpie-Sign-In": "kept" },
                   });
                   return response;
                 }
@@ -3306,16 +3319,45 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
   // Wrap official checkin: add non-zombie task-center rewards after official multi-part check-in, and never claim status when 410000 expired
   const __origCheckinV1 = __pluginV1.auth.checkin.bind(__pluginV1.auth);
   __pluginV1.auth.checkin = async (getAuth, chkOpts = {}) => {
-    const a0 = await getAuth();
-    const id0 = signinAccountKey(providerId, a0 || {});
+    const a0 = await getAuth().catch(() => null);
+    if (!a0) return { outcome: "inactive", message: "AutoClaw 未登录，请重新登录", until: nextBjIso(), signIn: "kept" };
+    const id0 = signinAccountKey(providerId, a0);
     const rel = __acAcquireLock(id0);
-    if (!rel) return { outcome: "failed", message: "该账号 AutoClaw 任务执行中，请稍候", signIn: "kept" };
+    if (!rel) {
+      return {
+        outcome: "failed",
+        message: "该账号 AutoClaw 签到/任务正在另一进程执行中（锁占用），已退避避免重复写入",
+        signIn: "kept",
+        until: new Date(Date.now() + 20 * 60_000 + Math.floor(Math.random() * 5 * 60_000)).toISOString(),
+      };
+    }
     try {
-      let r = await __origCheckinV1(getAuth, chkOpts);
-      // Official checkin refreshes internally via its own CAS and returns updated tokens to host; after it completes, refresh getAuth to get latest
+      let r;
+      try {
+        r = await __origCheckinV1(getAuth, chkOpts);
+      } catch (e) {
+        // 统一兜底：绝不向上 throw 无 until 的失败（宿主 throw 会 30 分钟后重刷）。
+        // 只有真 401/token 明确被拒且本机确实无有效 refresh 才 expired。
+        const msg = String(e?.message ?? e);
+        const reallyExpired = e?.signIn === "expired" && !bareToken(a0.refresh);
+        return {
+          outcome: "failed",
+          signIn: reallyExpired ? "expired" : "kept",
+          until: reallyExpired ? nextBjIso() : nextBjIso(Date.now(), 30 * 60_000),
+          message: `AutoClaw 签到未完成：${msg.slice(0, 180)}`,
+        };
+      }
+      if (!r || typeof r !== "object") {
+        r = { outcome: "failed", message: "签到返回空结果" };
+      }
+      if (!r.outcome || !["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"].includes(r.outcome)) {
+        r = { ...r, outcome: "failed" };
+      }
+      // Official checkin 完成后再跑非僵尸任务中心奖励（与签到写请求留 1.5–3 秒拟人间隔）
       const aNow = (await getAuth().catch(() => a0)) || a0;
       const at = bareToken(aNow?.access || "");
-      if (at && r && (r.outcome === "done" || r.outcome === "claimed")) {
+      if (at && (r.outcome === "done" || r.outcome === "claimed")) {
+        await __acSleep(1500 + Math.floor(Math.random() * 1500));
         try {
           const extra = await __acRunExtraTasksV1(at, homeHost);
           if (extra.claimed > 0) {
@@ -3328,7 +3370,13 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
           }
         } catch {}
       }
-      return r;
+      // 所有分支统一补齐 until 与正确的 signIn（绝不漏 until）
+      const out = { ...r };
+      if (!out.until || (typeof out.until === "string" && !Number.isFinite(Date.parse(out.until)))) {
+        out.until = nextBjIso(Date.now(), out.outcome === "failed" ? 30 * 60_000 : 0);
+      }
+      if (out.signIn !== "expired") out.signIn = "kept";
+      return out;
     } finally { rel(); }
   };
 
@@ -3830,7 +3878,7 @@ export const AutoclawCnAuthPlugin = makeAutoclawPlugin({
 
 /** 测试辅助（magpie/OpenCode 不会把它当插件调用）。 */
 export const _internal = {
-  __acRunExtraTasksV1, __acTaskCompleteV1,
+  __acRunExtraTasksV1, __acTaskCompleteV1, nextBjIso, AC_V1_DIR,
   settleMs: SETTLE_MS, unsavedRenewals,
   quotaRefusal, accountRefusal, fingerprintRefusal, bannedSaid,
   signInHolds, refusalWords, walletRoutes, fetchWallets, walletsError,
