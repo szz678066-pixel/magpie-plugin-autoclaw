@@ -1,0 +1,12 @@
+{
+  "package": "magpie-plugin-autoclaw",
+  "name": "AutoClaw (Zhipu)",
+  "providers": [
+    "autoclaw",
+    "autoclaw-cn"
+  ],
+  "summary": {
+    "en": "AutoClaw CN & Global provider with dead-token 410000 expiry detection and extra task-center rewards.",
+    "zh": "智谱 AutoClaw 国内/国际版供应商：修复 410000/用户未登录不误标过期的官方 bug，签到卡+活动福利+任务中心全部非僵尸任务自动领取，附带一键签到与独立浏览器。"
+  }
+}
