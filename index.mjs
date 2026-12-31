@@ -1387,7 +1387,21 @@ function magpieCfgDir() {
 }
 function usageStatePathDefault() {
   if (process.env.AUTOCLAW_USAGE_STATE_FILE) return process.env.AUTOCLAW_USAGE_STATE_FILE;
-  return `${magpieCfgDir()}/autoclaw-usage.json`;
+  const target = `${AC_V1_DIR}/autoclaw-usage.json`;
+  // 首次迁移：若 D 盘尚无状态文件而旧 C 盘配置目录有历史用量账本，只读复制到 D 盘，绝不往 C 盘写
+  try {
+    if (!existsSync(target)) {
+      const legacy = `${magpieCfgDir()}/autoclaw-usage.json`;
+      if (existsSync(legacy)) {
+        mkdirSync(AC_V1_DIR, { recursive: true });
+        const raw = readFileSync(legacy, "utf8");
+        const tmp = `${target}.${process.pid}.tmp`;
+        writeFileSync(tmp, raw, "utf8");
+        renameSync(tmp, target);
+      }
+    }
+  } catch {}
+  return target;
 }
 let usageState;
 /** 测试注入：指向临时目录，并丢掉内存缓存，测试之间互不沿用。 */
