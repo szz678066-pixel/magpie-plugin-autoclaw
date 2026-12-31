@@ -18,9 +18,10 @@
  */
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
 import * as http from "node:http";
 
@@ -702,8 +703,8 @@ function modelQuotaWindows(providerId, auth, now = Date.now(), extraIds = []) {
       resetsAt,
       ...(statedSecs ? { span: statedSecs } : {}),
       display: statedSecs
-        ? `免费额度已用完 · 官方 ${statedSecs / 3600}h 后重置（${beijingClock(resetsAt)} UTC+8）`
-        : `免费额度已用完 · 上游未给重置时刻，${beijingClock(resetsAt)}（UTC+8）再核`,
+        ? `免费额度已用完 · 官方 ${statedSecs / 3600} 小时后重置（${beijingClock(resetsAt)} 北京时间）`
+        : `免费额度已用完 · 上游未给重置时刻，${beijingClock(resetsAt)}（北京时间）再核查`,
     });
   }
   return out;
@@ -2724,22 +2725,143 @@ try { mkdirSync(AC_V1_DIR, { recursive: true }) } catch {}
 const __acSleep = (ms) => new Promise(r => setTimeout(r, ms))
 const AC_ZOMBIE_V1 = new Set(["daily_inspiration_center", "daily_signin"])
 
-function __acAcquireLock(id) {
+function __acPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
   try {
-    mkdirSync(AC_V1_DIR, { recursive: true })
-    const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
-    const dir = join(AC_V1_DIR, `lock-${safe}.lck`)
-    try { mkdirSync(dir) } catch (e) {
-      if (e?.code !== "EEXIST") return null
-      try {
-        if (Date.now() - statSync(dir).mtimeMs > 65 * 1000) rmSync(dir, { recursive: true, force: true })
-        else return null
-      } catch { return null }
-      try { mkdirSync(dir) } catch { return null }
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    // EPERM 说明进程存在但无权发信号；ESRCH 才是进程已退出（死锁）
+    return e?.code === "EPERM";
+  }
+}
+
+function __acReadLockOwner(file) {
+  try {
+    const txt = readFileSync(file, "utf8").trim();
+    try {
+      const j = JSON.parse(txt);
+      if (j && typeof j === "object") return j;
+    } catch {}
+    const m = txt.match(/^pid\s*[=:]\s*(\d+)/i) || txt.match(/^(\d+)/);
+    if (m) return { pid: Number(m[1]), at: statSync(file).mtimeMs };
+  } catch {}
+  return null;
+}
+
+function __acTryReapDeadLockFile(file) {
+  try {
+    const owner = __acReadLockOwner(file);
+    let st = null;
+    try { st = statSync(file); } catch {}
+    const age = st ? Date.now() - (owner?.at || st.mtimeMs || 0) : Infinity;
+    // pid 明确不存在 -> 死锁立即回收；pid 缺失且文件超旧（>5min）或 owner pid 不是当前进程但已死 -> 回收
+    if (owner && Number.isInteger(Number(owner.pid)) && Number(owner.pid) > 0) {
+      if (!__acPidAlive(Number(owner.pid))) {
+        try { rmSync(file, { force: true }); return true; } catch {}
+      }
+      return false;
     }
-    let done = false
-    return () => { if (!done) { done = true; try { rmSync(dir, { recursive: true, force: true }) } catch {} } }
-  } catch { return null }
+    // 兼容空文件/半写入（<5 秒刚建）不要误删
+    if (st && Date.now() - st.mtimeMs > 5_000 && age > 5 * 60_000) {
+      try { rmSync(file, { force: true }); return true; } catch {}
+    } else if (st && Date.now() - st.mtimeMs > 10_000 && !owner) {
+      // 空或不可解析内容且已存在 10 秒以上：残留死锁
+      try { rmSync(file, { force: true }); return true; } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+function __acTryReapLegacyLockDir(dir) {
+  // 旧版 lock-<key>.lck 目录锁：回收 mtime 超 90 秒或内部 pid 已死的目录
+  try {
+    const st = statSync(dir);
+    let ownerPid = 0;
+    try {
+      const txt = readFileSync(join(dir, "owner.json"), "utf8");
+      ownerPid = Number(JSON.parse(txt)?.pid || 0);
+    } catch {}
+    if (ownerPid > 0 && !__acPidAlive(ownerPid)) {
+      rmSync(dir, { recursive: true, force: true });
+      return true;
+    }
+    if (Date.now() - st.mtimeMs > 90_000) {
+      rmSync(dir, { recursive: true, force: true });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+// 进程内互斥队列（按账号键串行，避免同进程内 action 与原生 checkin 并发写）
+const __acInProcTails = new Map();
+
+function __acAcquireLockOnce(id) {
+  try {
+    mkdirSync(AC_V1_DIR, { recursive: true });
+    const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+    // 清理旧版可能残留的目录锁（带死 pid 检测）
+    const legacyDir = join(AC_V1_DIR, `lock-${safe}.lck`);
+    try { __acTryReapLegacyLockDir(legacyDir); } catch {}
+    const file = join(AC_V1_DIR, `checkin-${safe}.lock`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(file, JSON.stringify({ pid: process.pid, at: Date.now(), key: String(id) }), { encoding: "utf8", flag: "wx" });
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          try {
+            // 只删自己仍持有的锁，绝不误删后来者的锁
+            const cur = __acReadLockOwner(file);
+            if (cur && Number(cur.pid) === process.pid) rmSync(file, { force: true });
+            else if (!cur) { try { rmSync(file, { force: true }); } catch {} }
+          } catch {}
+        };
+      } catch (e) {
+        if (e?.code !== "EEXIST") return null;
+        if (__acTryReapDeadLockFile(file)) continue;
+        return null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function __acAcquireLock(id) {
+  return __acAcquireLockOnce(id);
+}
+
+// 等待锁释放（带超时），返回 release 函数或 null（超时）
+async function __acAcquireLockWait(id, { timeoutMs = 50_000, pollMs = 400, shouldAbort } = {}) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs));
+  for (;;) {
+    if (shouldAbort?.()) return null;
+    const rel = __acAcquireLockOnce(id);
+    if (rel) return rel;
+    if (Date.now() >= deadline) return null;
+    await __acSleep(Math.max(25, Math.min(pollMs, deadline - Date.now())));
+  }
+}
+
+async function __acWithInProcLock(id, fn) {
+  const key = String(id || "default");
+  const prev = __acInProcTails.get(key) || Promise.resolve();
+  let releaseTail;
+  const tail = new Promise((r) => { releaseTail = r; });
+  const tracked = prev.then(() => tail, () => tail);
+  __acInProcTails.set(key, tracked);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    releaseTail();
+    if (__acInProcTails.get(key) === tracked) __acInProcTails.delete(key);
+  }
 }
 
 async function __acRunExtraTasksV1(accessToken, host) {
@@ -2752,9 +2874,11 @@ async function __acRunExtraTasksV1(accessToken, host) {
   if (!tasks || !tasks.length) return out
   const todo = tasks.filter(t => t && t.task_id && !AC_ZOMBIE_V1.has(String(t.task_id)) && String(t.status || "") !== "completed" && t.completed !== true)
   // human spacing: only up to 3 non-daily tasks per run to avoid aggressive bot pattern
+  const budgetUntil = Date.now() + 25_000;
   for (const row of todo.slice(0, 3)) {
-    // 任务写请求之间保留 3–5 秒拟人随机间隔，避免连招触发 WAF
-    await __acSleep(3000 + Math.floor(Math.random() * 2000))
+    if (Date.now() > budgetUntil) break;
+    // 任务写请求之间保留 1.5–3 秒拟人随机间隔，避免连招触发 WAF，同时避免长时间占用签到锁
+    await __acSleep(1500 + Math.floor(Math.random() * 1500))
     const r = await __acTaskCompleteV1(accessToken, host, String(row.task_id))
     if (r.kind === "claimed" && (r.reward > 0 || r.reported)) {
       out.claimed++
@@ -2786,12 +2910,16 @@ async function __acTaskCompleteV1(accessToken, host, taskId) {
 }
 
 function __acOpenBrowserV1(providerId) {
+  // 只允许 Google Chrome（绝不回退 Edge），不带任何触发黄条的命令行开关
+  const localAppData = process.env.LOCALAPPDATA || "C:/Users/Default/AppData/Local"
+  const progFiles = process.env.ProgramFiles || "C:/Program Files"
+  const progFilesX86 = process.env["ProgramFiles(x86)"] || "C:/Program Files (x86)"
   const exe = process.env.MAGPIE_AUTOCLAW_BROWSER || [
-    join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
-    "C:/Program Files/Google/Chrome/Application/chrome.exe",
-    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+    join(progFiles, "Google", "Chrome", "Application", "chrome.exe"),
+    join(progFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
   ].find(p => { try { return existsSync(p) } catch { return false } })
-  if (!exe) return { message: "未找到 Chrome/Edge 浏览器" }
+  if (!exe || !/chrome\.exe$/i.test(String(exe))) return { message: "未找到 Google Chrome（chrome.exe），请在安装 Chrome 后重试" }
   const url = providerId === "autoclaw-cn" ? "https://autoglm.zhipuai.cn/autoclaw/" : "https://autoglm.ai/autoclaw"
   const dir = join(AC_V1_DIR, "browser", providerId)
   try {
@@ -3022,49 +3150,28 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
             .filter((w) => Math.round(w.balance) !== Math.round(total))
             .slice(0, 3);
 
-          // 签到窗口行 = 状态展示（开关指示交给 magpie 原生 checkin 的 Settings 开关）
+          // 签到窗口行 = 纯文本状态展示：按宿主 plugin_usage.go 纯文本契约
+          // （aside:true + display 非空 + 不传 used/limit/amount/balance -> w.Text=true -> 前端原样显示 display、不画进度条）
           const signinWindow = signinFinal
             ? [{
                 name: "每日签到",
-                // used 是 0–100 的百分比；签到行只表达状态，状态在 display 里
-                used: 0,
-                display: signinFinal.status === "completed"
-                  ? `今日已签 ✓${signinFinal.reward ? ` +${fmtPoints(signinFinal.reward)}` : ""}`
-                  : `今日未签${signinFinal.reward ? `（+${fmtPoints(signinFinal.reward)}）` : ""}`,
                 aside: true,
+                display: signinFinal.status === "completed"
+                  ? `今日已签 ✓${signinFinal.reward ? `（签到奖励 +${fmtPoints(signinFinal.reward)} 积分）` : ""}`
+                  : `今日未签${signinFinal.reward ? `（签到可得 +${fmtPoints(signinFinal.reward)} 积分）` : ""}`,
               }]
             : [];
 
-          // 本轮消耗窗口：用本地余额差值算（峰值 − 当前；任何上涨即新一轮）。
-          // 首日只有一次观察时不出这行。
-          // 键复用 signinAccountKey（#254）：显示名可以重复，没 uid 的旧账号按
-          // refresh token 哈希，同名的两个账号不能共用一本账。
+          // 本轮额度窗口：track.used 是「本轮已用积分」（峰值 − 当前），track.peak 是「本轮总量」。
+          // 宿主契约：amount = 已用数量（不是剩余！）、limit = 总量、used = 已用百分比（0~100）。
+          // 前端 quotaCount 默认显示 amount/limit + 已用 X%；用户切到「剩余」视图时自动显示 (limit-amount)/limit + 剩余 Y%，
+          // 无论哪种视图，数字、百分比与进度条始终一致。
           const track = balanceObserve(signinAccountKey(providerId, auth), total);
-          // 预付余额窗口（magpie ≥ v0.1.1790，#3950）：balance 是「还剩多少」的
-          // 一等读数，路由按它认识账号、不发明百分比——池子大的排前、花光的
-          // 垫底；旧宿主不认识这个字段，账号维持原状（未知），无副作用。
-          const windows = [...signinWindow, { name: "积分余额", balance: total, unit: "积分" }];
-          if (track.used > 0) {
-            const pct = track.peak > 0 ? Math.min(100, Math.round((track.used / track.peak) * 1000) / 10) : 0;
-            windows.unshift({
-              name: "本轮消耗",
-              // aside：只展示，不参与路由。这个百分比是「自上次上涨以来花掉的比例」，
-              // 不是「池子还剩多少」——路由的池子比较交给上面的 balance 窗口。
-              aside: true,
-              // used/remaining 是 0–100 的百分比；amount/limit 是原始积分
-              used: pct,
-              remaining: Math.max(0, 100 - pct),
-              amount: Math.round(track.used),
-              limit: Math.round(track.peak),
-              display: `${fmtPoints(track.used)} / ${fmtPoints(track.peak)} 积分`
-                + (track.daySpent > 0 ? ` · 今日 -${fmtPoints(track.daySpent)}` : "")
-                + (track.dayGained > 0 ? ` · 今日 +${fmtPoints(track.dayGained)}` : ""),
-            });
-          }
+          const lapseNoteParts = [];
+          const windows = signinWindow;
+          // 积分余额（预付钱包型行：用 balance + balanceText，前端原样显示 balanceText 且不画百分比条）
+          const balanceWindow = { name: "积分余额", balance: total, unit: "积分" };
 
-          // 活动积分：流水按 wallet 实例对账（credit − debit − expire），
-          // 精确可算。只读、失败静默省略——绝不抛错影响余额/签到行。
-          // 缓存按账号键；checkin 里 user-info 成功时会清掉（活动可能刚到账）。
           let campaignRow = null;
           try {
             const key = signinAccountKey(providerId, auth);
@@ -3073,33 +3180,57 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               campaignCached(key, () => fetchCampaignLedger(token, hosts)),
             ]);
             const camp = campaignBreakdown(entries);
-            // 积分到期作废：在余额窗口上标出何时丢多少（runsOutAt / runsOut），
-            // 路由会在那之前先花这个账号。不另开带 balance 的窗口——那会被
-            // 当成第二个资金池。丢的不会多于账户总余额。服务端的到期批次
-            // （每个实例此刻还剩多少）为准；读不到才用活动流水算的。
+            // 积分到期作废提示标在钱包行上（runsOutAt / runsOut），不另开带 balance 的钱包避免重复计入路由
             const lapse = expiringSoonest(pages) ?? camp;
             if (lapse?.lapseAt && lapse.lapsing > 0 && total > 0) {
-              const bal = windows.find((w) => w.name === "积分余额");
-              if (bal) Object.assign(bal, { runsOutAt: new Date(lapse.lapseAt).toISOString(), runsOut: Math.min(total, lapse.lapsing) });
+              balanceWindow.runsOutAt = new Date(lapse.lapseAt).toISOString();
+              balanceWindow.runsOut = Math.min(total, lapse.lapsing);
+              lapseNoteParts.push(`（${fmtPoints(lapse.lapsing)} 积分将于 ${beijingClock(new Date(lapse.lapseAt).toISOString())} 后到期）`);
             }
             if (camp && (camp.claimed > 0 || camp.expired > 0)) {
+              // 活动流水窗口只覆盖最近约 151 条记录，窗口外的消耗/失效未计入，故流水差额（如 360）
+              // 可能高于服务端真实总余额（如 0）。明确写清口径，消除「活动剩 360 为何总余额是 0」的误解。
               const label = camp.labels.length === 1 ? `（${camp.labels[0].slice(0, 40)}）`
                 : camp.labels.length > 1 ? `（${camp.labels.length} 个活动）` : "";
-              const text = [`剩 ${fmtPoints(camp.remaining)}${label}`, `已领 ${fmtPoints(camp.claimed)}`, `过期 ${fmtPoints(camp.expired)}`].join(" · ");
-              campaignRow = { name: "活动积分", used: 0, aside: true, display: `${text}（近期）` };
+              campaignRow = {
+                name: "活动赠送流水参考",
+                aside: true,
+                display: `近期活动/签到赠送：累计入账 ${fmtPoints(camp.claimed)} · 过期作废 ${fmtPoints(camp.expired)}${label}（流水差额约 ${fmtPoints(camp.remaining)}，流水窗口不含更早扣减，实际可用以「积分余额」为准）`,
+              };
             }
           } catch { /* 活动行是展示性质：读不到就省略 */ }
 
-          // 积分是纯余额，没有总量也没有已用量：只放在 balance 里。细分钱包
-          // 一并写进 balance。活动行放最后（text 行；绝不带 balance——
-          // magpie ≥ v0.1.1790 会把窗口的 balance 当资金池，重复计入路由）。
-          const parts = named.map((w) => `${w.name} ${Math.round(w.balance)}`);
+          if (track.peak > 0) {
+            const amount = Math.max(0, Math.round(track.used));
+            const limit = Math.max(amount, Math.round(track.peak));
+            const pct = limit > 0 ? Math.round((amount / limit) * 1000) / 10 : 0;
+            windows.unshift({
+              name: "本轮额度",
+              aside: true,
+              used: pct,
+              amount,
+              limit,
+              unit: "积分",
+              display: `已用 ${fmtPoints(amount)} / 共 ${fmtPoints(limit)} 积分（剩余 ${fmtPoints(Math.max(0, limit - amount))} 积分）`
+                + (track.daySpent > 0 ? ` · 今日已用 ${fmtPoints(track.daySpent)}` : "")
+                + (track.dayGained > 0 ? ` · 今日入账 ${fmtPoints(track.dayGained)}` : ""),
+            });
+          }
+
+          // 积分是纯余额，没有总量也没有已用量：只放在 balance 窗口的 balance 字段里；细分钱包写进 balanceText。
+          // 活动赠送流水参考行放在最后（纯文本行，绝不带 balance，避免被当成第二个资金池）。
+          const parts = named.map((w) => `${w.name} ${fmtPoints(w.balance)}`);
+          const walletSummary = `${fmtPoints(total)} 积分${parts.length ? `（${parts.join(" · ")}）` : ""}${lapseNoteParts.join("")}`;
+          balanceWindow.balanceText = walletSummary;
+          windows.push(balanceWindow);
           if (campaignRow) windows.push(campaignRow);
           // provider.models 是宿主给的当前模型清单：新模型（只在官方目录里、
           // 静态表没有）也要有自己的额度行，否则它的用尽状态无处表达。
           windows.push(...modelQuotaWindows(providerId, auth, Date.now(), Object.keys(provider?.models ?? {})));
           return {
-            balance: `${fmtPoints(total)} 积分${parts.length ? `（${parts.join(" · ")}）` : ""}`,
+            plan: providerId === "autoclaw-cn" ? "AutoClaw 国内版" : "AutoClaw 国际版",
+            balance: `可用积分 ${fmtPoints(total)} 积分${parts.length ? `（${parts.join(" · ")}）` : ""}`,
+            signIn: "kept",
             windows,
           };
         } catch (e) {
@@ -3318,75 +3449,157 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
   };
   // Wrap official checkin: add non-zombie task-center rewards after official multi-part check-in, and never claim status when 410000 expired
   const __origCheckinV1 = __pluginV1.auth.checkin.bind(__pluginV1.auth);
+  // 只读预查今日是否已签（不执行任何写请求）：优先看连续签到卡片，再看旧 daily_signin 任务。
+  const __acReadOnlySignedToday = async (authObj) => {
+    const tok = bareToken(authObj?.access || "");
+    if (!tok) return { known: false, signed: false };
+    try {
+      const card = await readCheckinCard(tok, providerId);
+      if (card && card.claim_status === "claimed") {
+        return { known: true, signed: true, credit: optNumber(card.claimed_amount), streak: cardStreak(card.daily?.streak) };
+      }
+      if (card && card.card_visible === true && card.claim_status === "unclaimed") {
+        return { known: true, signed: false };
+      }
+    } catch {}
+    return { known: false, signed: false };
+  };
+
+  const __acNormalizeCheckinResult = (r) => {
+    const now = Date.now();
+    const out = { ...(r && typeof r === "object" ? r : { outcome: "failed", message: "签到返回空结果" }) };
+    const allowed = ["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"];
+    if (!allowed.includes(out.outcome)) out.outcome = "failed";
+    const parsedUntil = typeof out.until === "number" ? out.until : Date.parse(out.until || "");
+    if (!out.until || !Number.isFinite(parsedUntil) || parsedUntil <= now) {
+      // 非 done/claimed 一律带非空未来 until；done/claimed 带到次日北京时间 00:20 便于跨日刷新
+      if (out.outcome === "done" || out.outcome === "claimed") out.until = nextBjIso(now, 0);
+      else if (out.outcome === "inactive") out.until = nextBjIso(now, 60 * 60_000);
+      else out.until = new Date(now + 30 * 60_000).toISOString();
+    }
+    if (out.outcome !== "done" && out.outcome !== "claimed" && !out.until) {
+      out.until = new Date(now + 30 * 60_000).toISOString();
+    }
+    if (out.signIn !== "expired") out.signIn = "kept";
+    return out;
+  };
+
   __pluginV1.auth.checkin = async (getAuth, chkOpts = {}) => {
     const a0 = await getAuth().catch(() => null);
-    if (!a0) return { outcome: "inactive", message: "AutoClaw 未登录，请重新登录", until: nextBjIso(), signIn: "kept" };
-    const id0 = signinAccountKey(providerId, a0);
-    const rel = __acAcquireLock(id0);
-    if (!rel) {
-      return {
-        outcome: "failed",
-        message: "该账号 AutoClaw 签到/任务正在另一进程执行中（锁占用），已退避避免重复写入",
-        signIn: "kept",
-        until: new Date(Date.now() + 20 * 60_000 + Math.floor(Math.random() * 5 * 60_000)).toISOString(),
-      };
+    if (!a0 || (!a0.access && !a0.refresh)) {
+      return { outcome: "inactive", message: "AutoClaw 未登录，请重新登录", until: nextBjIso(), signIn: "kept" };
     }
-    try {
-      let r;
-      try {
-        r = await __origCheckinV1(getAuth, chkOpts);
-      } catch (e) {
-        // 统一兜底：绝不向上 throw 无 until 的失败（宿主 throw 会 30 分钟后重刷）。
-        // 只有真 401/token 明确被拒且本机确实无有效 refresh 才 expired。
-        const msg = String(e?.message ?? e);
-        const reallyExpired = e?.signIn === "expired" && !bareToken(a0.refresh);
-        return {
-          outcome: "failed",
-          signIn: reallyExpired ? "expired" : "kept",
-          until: reallyExpired ? nextBjIso() : nextBjIso(Date.now(), 30 * 60_000),
-          message: `AutoClaw 签到未完成：${msg.slice(0, 180)}`,
-        };
-      }
-      if (!r || typeof r !== "object") {
-        r = { outcome: "failed", message: "签到返回空结果" };
-      }
-      if (!r.outcome || !["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"].includes(r.outcome)) {
-        r = { ...r, outcome: "failed" };
-      }
-      // Official checkin 完成后再跑非僵尸任务中心奖励（与签到写请求留 1.5–3 秒拟人间隔）
-      const aNow = (await getAuth().catch(() => a0)) || a0;
-      const at = bareToken(aNow?.access || "");
-      if (at && (r.outcome === "done" || r.outcome === "claimed")) {
-        await __acSleep(1500 + Math.floor(Math.random() * 1500));
+    // 锁键：按「供应商 + 账号 uid」隔离（autoclaw 国际版与 autoclaw-cn 国内版各自独立、同账号跨入口共享同一把锁）
+    const id0 = signinAccountKey(providerId, a0);
+    const lockTimeoutMs = Number.isFinite(Number(chkOpts?.lockTimeoutMs))
+      ? Number(chkOpts.lockTimeoutMs)
+      : Number(process.env.AUTOCLAW_CHECKIN_LOCK_TIMEOUT_MS || 50_000);
+    const lockPollMs = Number.isFinite(Number(chkOpts?.lockPollMs))
+      ? Number(chkOpts.lockPollMs)
+      : Number(process.env.AUTOCLAW_CHECKIN_LOCK_POLL_MS || 400);
+
+    return __acWithInProcLock(id0, async () => {
+      // 1) 撞锁时先只读预查：若今日已签直接返回 done，不发任何写请求
+      const relFast = __acAcquireLockOnce(id0);
+      if (!relFast) {
         try {
-          const extra = await __acRunExtraTasksV1(at, homeHost);
-          if (extra.claimed > 0) {
-            r = {
-              ...r,
-              outcome: "claimed",
-              credit: Number(r.credit || 0) + extra.credit,
-              message: `${r.message || "签到已完成"}；额外任务 +${extra.credit} 积分（${extra.names.join("、")}）`,
-            };
+          const pre = await __acReadOnlySignedToday(a0);
+          if (pre.signed) {
+            return { outcome: "done", ...(pre.credit ? { credit: pre.credit } : {}), ...(pre.streak ? { streak: pre.streak } : {}), signIn: "kept", until: nextBjIso(), message: `今日已签到${pre.streak ? ` · 连续 ${pre.streak} 天` : ""}（其他任务正在收尾，已直接确认签到状态）` };
           }
         } catch {}
       }
-      // 所有分支统一补齐 until 与正确的 signIn（绝不漏 until）
-      const out = { ...r };
-      if (!out.until || (typeof out.until === "string" && !Number.isFinite(Date.parse(out.until)))) {
-        out.until = nextBjIso(Date.now(), out.outcome === "failed" ? 30 * 60_000 : 0);
+
+      // 2) 带超时等待锁释放（默认最多 50 秒；死锁 pid 会在轮询中被立即回收）
+      const rel = relFast || await __acAcquireLockWait(id0, {
+        timeoutMs: lockTimeoutMs,
+        pollMs: lockPollMs,
+      });
+      if (!rel) {
+        // 等超时仍未拿到锁：绝不返回 failed / action_required 让用户看红字或被宿主重刷
+        // 返回 inactive + 15 分钟后的 until + signIn: kept：
+        // - 宿主手动按压 settled() 对 inactive 重问一次也仍是安静文案，绝不报「签到失败」；
+        // - GUI pluginCheckinPending() 看到 inactive + until 会显示「稍后重试」而非失败；
+        // - 后台 keepCheckedIn 循环到期后会按 until 重新调度补签。
+        return {
+          outcome: "inactive",
+          signIn: "kept",
+          until: new Date(Date.now() + 15 * 60_000).toISOString(),
+          message: "上一笔签到任务仍在收尾，已自动排入稍后重试（约15分钟后自动补签）",
+        };
       }
-      if (out.signIn !== "expired") out.signIn = "kept";
-      return out;
-    } finally { rel(); }
+
+      try {
+        // 3) 拿到锁后再做一次只读确认（防并发重复写入），已签且非强制任务则不重复签到
+        if (!chkOpts?.forceTasks) {
+          try {
+            const after = await __acReadOnlySignedToday((await getAuth().catch(() => a0)) || a0);
+            if (after.signed && !chkOpts?.skipPrecheckDone) {
+              return {
+                outcome: "done",
+                ...(after.credit ? { credit: after.credit } : {}),
+                ...(after.streak ? { streak: after.streak } : {}),
+                signIn: "kept",
+                until: nextBjIso(),
+                message: `今日已签到${after.streak ? ` · 连续 ${after.streak} 天` : ""}`,
+              };
+            }
+          } catch {}
+        }
+
+        let r;
+        try {
+          r = await __origCheckinV1(getAuth, chkOpts);
+        } catch (e) {
+          const msg = String(e?.message ?? e);
+          const reallyExpired = e?.signIn === "expired" && !bareToken(a0.refresh);
+          return __acNormalizeCheckinResult({
+            outcome: "failed",
+            signIn: reallyExpired ? "expired" : "kept",
+            until: reallyExpired ? nextBjIso() : new Date(Date.now() + 30 * 60_000).toISOString(),
+            message: `AutoClaw 签到未完成：${msg.slice(0, 180)}`,
+          });
+        }
+        if (!r || typeof r !== "object") {
+          r = { outcome: "failed", message: "签到返回空结果" };
+        }
+        // Official checkin 完成后再跑非僵尸任务中心奖励（有总时间预算，避免长时间持锁）
+        const aNow = (await getAuth().catch(() => a0)) || a0;
+        const at = bareToken(aNow?.access || "");
+        if (at && (r.outcome === "done" || r.outcome === "claimed") && chkOpts?.skipExtraTasks !== true) {
+          await __acSleep(1200 + Math.floor(Math.random() * 800));
+          try {
+            const extra = await __acRunExtraTasksV1(at, homeHost);
+            if (extra.claimed > 0) {
+              r = {
+                ...r,
+                outcome: "claimed",
+                credit: Number(r.credit || 0) + extra.credit,
+                message: `${r.message || "签到已完成"}；额外任务 +${extra.credit} 积分（${extra.names.join("、")}）`,
+              };
+            }
+          } catch {}
+        }
+        return __acNormalizeCheckinResult(r);
+      } finally {
+        try { rel(); } catch {}
+      }
+    });
   };
 
-  __pluginV1.auth.action = async (getAuth, _prov, { id } = {}) => {
+  __pluginV1.auth.action = async (getAuth, _prov, opts = {}) => {
+    const id = opts?.id;
     if (id === "open_browser") {
       return __acOpenBrowserV1(providerId);
     }
     if (id !== "checkin" && id !== "tasks") return { message: `未知操作：${id || ""}` };
-    await __acSleep(500 + Math.floor(Math.random() * 800));
-    return __pluginV1.auth.checkin(getAuth, { forceTasks: true });
+    await __acSleep(300 + Math.floor(Math.random() * 500));
+    const r = await __pluginV1.auth.checkin(getAuth, {
+      forceTasks: true,
+      ...(opts?.lockTimeoutMs !== undefined ? { lockTimeoutMs: opts.lockTimeoutMs } : {}),
+      ...(opts?.lockPollMs !== undefined ? { lockPollMs: opts.lockPollMs } : {}),
+    });
+    return { ...r, message: r?.message || (r?.outcome === "done" ? "今日已签到" : "签到已处理") };
   };
 
   if (typeof __pluginV1.auth.usage === "function") {
@@ -3879,6 +4092,7 @@ export const AutoclawCnAuthPlugin = makeAutoclawPlugin({
 /** 测试辅助（magpie/OpenCode 不会把它当插件调用）。 */
 export const _internal = {
   __acRunExtraTasksV1, __acTaskCompleteV1, nextBjIso, AC_V1_DIR,
+  __acAcquireLock, __acAcquireLockOnce, __acAcquireLockWait, __acWithInProcLock, __acPidAlive, __acTryReapDeadLockFile,
   settleMs: SETTLE_MS, unsavedRenewals,
   quotaRefusal, accountRefusal, fingerprintRefusal, bannedSaid,
   signInHolds, refusalWords, walletRoutes, fetchWallets, walletsError,
