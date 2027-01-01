@@ -1271,10 +1271,13 @@ function overseasModels() {
 /** The CN live managed-model catalog, saved by AutoClaw 2.1.0. */
 function managedModels() {
   return {
-    "zai_auto": { name: "Auto", id: "zai_auto", limit: { context: 200000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zai_auto-fast": { name: "Auto-Fast", id: "zai_auto-fast", limit: { context: 200000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
-    "zaicoding_glm-5.3": { name: "GLM-5.3", id: "zaicoding_glm-5.3", limit: { context: 200000, output: 131072 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS },
-    "zai_glm-5.3-flash": { name: "GLM-5.3-Flash", id: "zai_glm-5.3-flash", limit: { context: 200000, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_auto": { name: "Auto", id: "zai_auto", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_auto-fast": { name: "Auto-Fast", id: "zai_auto-fast", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zaicoding_glm-5.3": { name: "GLM-5.3", id: "zaicoding_glm-5.3", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: false, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.3-flash": { name: "GLM-5.3-Flash", id: "zai_glm-5.3-flash", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.4": { name: "GLM-5.4", id: "zai_glm-5.4", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.3-flashx": { name: "GLM-5.3-FlashX", id: "zai_glm-5.3-flashx", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
+    "zai_glm-5.3-flashx-legal": { name: "GLM-5.3-FlashX-Legal", id: "zai_glm-5.3-flashx-legal", limit: { context: 1048576, output: 131072 }, reasoning: true, attachment: true, tool_call: true, variants: VARIANTS },
   };
 }
 
@@ -1390,7 +1393,7 @@ function catalogEntry(raw) {
   if (!id) return null;
   if (raw.api !== undefined && raw.api !== "openai-completions" && raw.api !== "anthropic-messages") return null;
   const context = catalogInt(raw.contextWindow, 1e7);
-  const contextWindow = context !== undefined && context >= 1000 ? (context >= 1000000 ? 200000 : context) : undefined;
+  const contextWindow = context !== undefined && context >= 1000 ? context : undefined;
   const max = catalogInt(raw.maxTokens, 1e6);
   const maxTokens = max !== undefined && (contextWindow === undefined || max < contextWindow) ? max : undefined;
   const input = Array.isArray(raw.input) ? raw.input.filter((x) => x === "text" || x === "image") : [];
@@ -1428,7 +1431,7 @@ function catalogRow(entry, providerId, given, template) {
   const reasoning = bare ? (known?.reasoning ?? false) : entry.reasoning;
   const image = bare ? (known?.attachment ?? false) : entry.image;
   const rawContext = entry.contextWindow ?? known?.limit?.context ?? base.limit?.context ?? 0;
-  const context = Number.isFinite(Number(rawContext)) && Number(rawContext) >= 1000 && Number(rawContext) < 1000000 ? Number(rawContext) : 200000;
+  const context = Number.isFinite(Number(rawContext)) && Number(rawContext) >= 1000 ? Number(rawContext) : 200000;
   const output = entry.maxTokens ?? known?.limit?.output ?? (given ? base.limit?.output : undefined) ?? 0;
   const variants = entry.levels?.length
     ? Object.fromEntries(entry.levels.map((effort) => [effort, { reasoningEffort: effort }]))
