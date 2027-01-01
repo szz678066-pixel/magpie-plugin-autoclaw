@@ -1261,10 +1261,10 @@ const VARIANTS = Object.fromEntries(["low", "high", "max"].map((effort) => [effo
 function overseasModels() {
   // Live verified overseas catalog: zai_glm-5-turbo and tdpsk_deepseek-* are gone upstream (400 非法模型).
   return {
-    "zai_auto": { name: "GLM Auto (路由)", id: "zai_auto", limit: { context: 200000, output: 32000 }, reasoning: true, tool_call: true },
-    "zai_auto-fast": { name: "GLM Auto Fast", id: "zai_auto-fast", limit: { context: 200000, output: 32000 }, reasoning: true, tool_call: true },
-    "zaicoding_glm-5.3": { name: "GLM-5.3 Coding", id: "zaicoding_glm-5.3", limit: { context: 200000, output: 131072 }, reasoning: true, tool_call: true },
-    "zai_glm-5.3-flash": { name: "GLM-5.3 Flash", id: "zai_glm-5.3-flash", limit: { context: 200000, output: 32000 }, reasoning: true, tool_call: true },
+    "zai_auto": { name: "GLM Auto (路由)", id: "zai_auto", limit: { context: 1048576, output: 131072 }, reasoning: true, tool_call: true },
+    "zai_auto-fast": { name: "GLM Auto Fast", id: "zai_auto-fast", limit: { context: 1048576, output: 131072 }, reasoning: true, tool_call: true },
+    "zaicoding_glm-5.3": { name: "GLM-5.3 Coding", id: "zaicoding_glm-5.3", limit: { context: 1048576, output: 131072 }, reasoning: true, tool_call: true },
+    "zai_glm-5.3-flash": { name: "GLM-5.3 Flash", id: "zai_glm-5.3-flash", limit: { context: 1048576, output: 131072 }, reasoning: true, tool_call: true },
   };
 }
 
@@ -1392,9 +1392,9 @@ function catalogEntry(raw) {
   const id = catalogText(raw.id, 256);
   if (!id) return null;
   if (raw.api !== undefined && raw.api !== "openai-completions" && raw.api !== "anthropic-messages") return null;
-  const context = catalogInt(raw.contextWindow, 1e7);
+  const context = catalogInt(raw.contextWindow ?? raw.context_window ?? raw.max_context_tokens ?? raw.limit?.context, 1e7);
   const contextWindow = context !== undefined && context >= 1000 ? context : undefined;
-  const max = catalogInt(raw.maxTokens, 1e6);
+  const max = catalogInt(raw.maxTokens ?? raw.max_tokens ?? raw.limit?.output, 1e6);
   const maxTokens = max !== undefined && (contextWindow === undefined || max < contextWindow) ? max : undefined;
   const input = Array.isArray(raw.input) ? raw.input.filter((x) => x === "text" || x === "image") : [];
   const levelsRaw = raw.reasoningLevel ?? raw.reasoningLevels;
@@ -1431,8 +1431,8 @@ function catalogRow(entry, providerId, given, template) {
   const reasoning = bare ? (known?.reasoning ?? false) : entry.reasoning;
   const image = bare ? (known?.attachment ?? false) : entry.image;
   const rawContext = entry.contextWindow ?? known?.limit?.context ?? base.limit?.context ?? 0;
-  const context = Number.isFinite(Number(rawContext)) && Number(rawContext) >= 1000 ? Number(rawContext) : 200000;
-  const output = entry.maxTokens ?? known?.limit?.output ?? (given ? base.limit?.output : undefined) ?? 0;
+  const context = Number.isFinite(Number(rawContext)) && Number(rawContext) >= 1000 ? Number(rawContext) : 1048576;
+  const output = entry.maxTokens ?? known?.limit?.output ?? (given ? base.limit?.output : undefined) ?? 131072;
   const variants = entry.levels?.length
     ? Object.fromEntries(entry.levels.map((effort) => [effort, { reasoningEffort: effort }]))
     : known?.variants ?? (providerId === "autoclaw-cn" && reasoning ? VARIANTS : {});
