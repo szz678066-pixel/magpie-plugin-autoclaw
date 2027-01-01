@@ -3209,7 +3209,7 @@ function makeAutoclawPlugin({ providerId, providerName, homeHost, loginMethod })
               campaignRow = {
                 name: "活动赠送流水参考",
                 aside: true,
-                display: `近期活动/签到赠送：累计入账 ${fmtPoints(camp.claimed)} · 过期作废 ${fmtPoints(camp.expired)}${label}（流水差额约 ${fmtPoints(camp.remaining)}，流水窗口不含更早扣减，实际可用以「积分余额」为准）`,
+                display: `活动累计入账 ${fmtPoints(camp.claimed)} · 过期 ${fmtPoints(camp.expired)}`,
               };
             }
           } catch { /* 活动行是展示性质：读不到就省略 */ }
