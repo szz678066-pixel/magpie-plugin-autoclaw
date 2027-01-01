@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-autoclaw",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "AutoClaw (智谱) Magpie 插件：修复 410000 死 token 不判过期的无限重试 bug，自动完成签到卡+活动奖励+任务中心非僵尸积分任务",
   "type": "module",
   "main": "./chrome-entry.mjs",
